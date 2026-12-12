@@ -57,6 +57,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from safe_fetch import validate_url  # shared SSRF guard (F-S11)
 import cyber_civ as core
 
 # ---------------------------------------------------------------------------
@@ -514,6 +515,13 @@ def chat(cfg: LLMConfig, system: str, user: str) -> dict:
             {"role": "user", "content": user},
         ],
     }
+    # SSRF guard (F-S11): the base URL is operator-configured (env /
+    # CLI), so plain http to loopback is allowed for a local Ollama;
+    # anything else must be https to a public address.
+    try:
+        validate_url(url, allow_loopback=True)
+    except ValueError as e:
+        raise LLMError(f"API URL blocked: {e}")
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode(),
@@ -523,7 +531,7 @@ def chat(cfg: LLMConfig, system: str, user: str) -> dict:
     )
     _CALLS += 1
     try:
-        with urllib.request.urlopen(req, timeout=cfg.timeout) as resp:
+        with urllib.request.urlopen(req, timeout=cfg.timeout) as resp:  # nosec B310 - URL validated by safe_fetch.validate_url above
             body = json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         detail = e.read().decode(errors="replace")[:300]

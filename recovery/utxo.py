@@ -24,6 +24,14 @@ import json
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
+
+try:
+    from ..safe_fetch import validate_url
+except ImportError:  # run as a loose module, not as a package
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from safe_fetch import validate_url
 
 DEFAULT_BASE_URL = "https://blockstream.info/api"
 FALLBACK_BASE_URL = "https://mempool.space/api"
@@ -51,11 +59,21 @@ def _get_json(url: str):
     """GET a URL and parse the JSON body. Raises IndexerError on
     any failure (network, HTTP status, bad JSON)."""
     try:
+        # SSRF guard (F-S11): the indexer base URL is caller-supplied
+        # via /ingest/xpub, so it is held to https-only + public
+        # addresses. A blocked URL becomes an IndexerError, like any
+        # other unreachable indexer. (The /ingest/xpub endpoint
+        # itself — the doctorate HIGH blind SSRF — is a separate
+        # known item and is not changed here.)
+        validate_url(url)
+    except ValueError as exc:
+        raise IndexerError(f"indexer URL blocked: {exc}") from exc
+    try:
         request = urllib.request.Request(url, headers={
             "User-Agent": "CyberCIV-Recovery/1.0",
             "Accept": "application/json",
         })
-        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as resp:
+        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as resp:  # nosec B310 - URL validated by safe_fetch.validate_url above
             body = resp.read()
     except urllib.error.HTTPError as exc:
         raise IndexerError(

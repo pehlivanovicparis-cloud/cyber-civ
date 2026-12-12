@@ -25,6 +25,14 @@ RENTAL_ADMIN_TOKEN       admin bearer token (required)
 RENTAL_PROVIDER_KEY      upstream LLM API key (required, never leaves server)
 RENTAL_PROVIDER_BASE_URL upstream base URL (default https://api.openai.com/v1)
 RENTAL_MODEL             default model (default gpt-4o-mini)
+RENTAL_MODELS            comma-separated model allowlist (default: just
+                         RENTAL_MODEL — caller-chosen models outside this
+                         list are rejected with 400)
+RENTAL_MAX_TOKENS        max_tokens cap for caller requests (default 4096;
+                         larger values are clamped, not rejected)
+RENTAL_ADMIN_RATE_LIMIT  admin-endpoint requests/minute per IP (default 30)
+RENTAL_BIND_ALL          set to "1" to bind 0.0.0.0 (Render deploy);
+                         default binds 127.0.0.1
 RENTAL_PROMPT_DIR        dir with SYSTEM_PROMPT.md + KNOWLEDGE.md
                          (default ../assistant relative to this file)
 RENTAL_DB                sqlite path (default rental.db next to this file)
@@ -42,6 +50,7 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 import urllib.request
@@ -49,6 +58,11 @@ import urllib.error
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+# Shared SSRF guard (repo root). Rental runs as a script / imported
+# with only its own dir on sys.path, so add the repo root first.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from safe_fetch import validate_url  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 
@@ -67,10 +81,30 @@ ADMIN_TOKEN = env("RENTAL_ADMIN_TOKEN", required=True)
 PROVIDER_KEY = env("RENTAL_PROVIDER_KEY", required=True)
 PROVIDER_BASE = env("RENTAL_PROVIDER_BASE_URL", "https://api.openai.com/v1").rstrip("/")
 MODEL = env("RENTAL_MODEL", "gpt-4o-mini")
+# Model allowlist (F-S7): only operator-configured models are ever
+# forwarded to the paid upstream. RENTAL_MODELS is a comma-separated
+# list; when unset, the allowlist is exactly the default model.
+ALLOWED_MODELS = frozenset(
+    m.strip() for m in
+    env("RENTAL_MODELS", MODEL).split(",") if m.strip())
+# Cap on caller-supplied max_tokens (F-S7). Larger values are clamped
+# to this, so a caller cannot make the operator pay for an unbounded
+# completion in one request.
+MAX_TOKENS = int(env("RENTAL_MAX_TOKENS", "4096"))
+# Caps on caller-supplied messages (F-S7): at most 100 messages, each
+# content at most 8000 chars. Above that the request is rejected 400.
+MAX_MESSAGES = 100
+MAX_MESSAGE_CHARS = 8000
+# Maximum request body size (F-S6). Chat/admin bodies are small JSON;
+# 1 MiB is generous. Above that the request is rejected 413 before
+# any of the body is read.
+MAX_BODY_BYTES = 1_048_576
 PROMPT_DIR = Path(env("RENTAL_PROMPT_DIR", str(HERE.parent / "assistant")))
 DB_PATH = Path(env("RENTAL_DB", str(HERE / "rental.db")))
 PORT = int(env("RENTAL_PORT", "8765"))
 RATE_LIMIT = int(env("RENTAL_RATE_LIMIT", "30"))
+# Admin-endpoint rate limit, requests/minute per client IP (F-S19).
+ADMIN_RATE_LIMIT = int(env("RENTAL_ADMIN_RATE_LIMIT", "30"))
 
 TIERS = {
     "starter": 1_000,
@@ -178,22 +212,56 @@ def usage_summary(customer_id: int) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Rate limiting (in-memory, per key hash)
+# Rate limiting (in-memory, per key hash / per IP)
 # ---------------------------------------------------------------------------
 
 _hits: dict[str, list[float]] = {}
 _hits_lock = threading.Lock()
 
 
-def rate_ok(key_hash: str) -> bool:
+def _window_ok(store: dict[str, list[float]], key: str, limit: int) -> bool:
     now = time.time()
     with _hits_lock:
-        lst = _hits.setdefault(key_hash, [])
+        lst = store.setdefault(key, [])
         lst[:] = [t for t in lst if now - t < 60]
-        if len(lst) >= RATE_LIMIT:
+        if len(lst) >= limit:
             return False
         lst.append(now)
         return True
+
+
+def rate_ok(key_hash: str) -> bool:
+    return _window_ok(_hits, key_hash, RATE_LIMIT)
+
+
+# Admin endpoints get their own bucket, keyed by client IP (F-S19).
+# The chat limiter above is per customer key; admin has one shared
+# token, so per-IP is the only key that separates callers.
+_admin_hits: dict[str, list[float]] = {}
+
+
+def admin_rate_ok(ip: str) -> bool:
+    return _window_ok(_admin_hits, ip, ADMIN_RATE_LIMIT)
+
+
+# ---------------------------------------------------------------------------
+# Security headers (F-S14)
+# ---------------------------------------------------------------------------
+# Conservative set on every JSON response. No HSTS: this service is
+# reached over plain HTTP on localhost / behind the operator's own
+# TLS-terminating proxy, and HSTS over HTTP is ignored by browsers.
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+    "Cache-Control": "no-store",
+}
+
+
+def _apply_security_headers(handler: BaseHTTPRequestHandler) -> None:
+    for name, value in SECURITY_HEADERS.items():
+        handler.send_header(name, value)
 
 
 # ---------------------------------------------------------------------------
@@ -209,14 +277,22 @@ class ProviderError(Exception):
 def provider_chat(messages: list, model: str, **kwargs) -> dict:
     payload = {"model": model, "messages": messages}
     payload.update(kwargs)
+    url = f"{PROVIDER_BASE}/chat/completions"
+    # SSRF guard (F-S11): the provider base is operator-configured
+    # (env), so plain http to loopback is allowed for local stubs;
+    # anything else must be https to a public address.
+    try:
+        validate_url(url, allow_loopback=True)
+    except ValueError as e:
+        raise ProviderError(502, f"upstream URL blocked: {e}")
     req = urllib.request.Request(
-        f"{PROVIDER_BASE}/chat/completions",
+        url,
         data=json.dumps(payload).encode(),
         headers={"Authorization": f"Bearer {PROVIDER_KEY}",
                  "Content-Type": "application/json"},
         method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=90) as resp:
+        with urllib.request.urlopen(req, timeout=90) as resp:  # nosec B310 - URL validated by safe_fetch.validate_url above
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         try:
@@ -242,17 +318,50 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        _apply_security_headers(self)
         self.end_headers()
         self.wfile.write(body)
 
+    class BodyTooLargeError(ValueError):
+        """Request body exceeds MAX_BODY_BYTES. Mapped to HTTP 413."""
+
     def _body(self) -> dict:
-        length = int(self.headers.get("Content-Length", 0) or 0)
+        # F-S6: a malformed Content-Length used to raise an uncaught
+        # ValueError (500); an absent cap let a caller make the server
+        # read an unbounded body. Both are rejected here, before any
+        # of the body is read.
+        raw_length = self.headers.get("Content-Length", 0) or 0
+        try:
+            length = int(raw_length)
+        except (TypeError, ValueError):
+            raise ValueError("malformed Content-Length")
+        if length < 0:
+            raise ValueError("malformed Content-Length")
         if not length:
             return {}
+        if length > MAX_BODY_BYTES:
+            raise self.BodyTooLargeError(
+                f"request body too large: {length} bytes "
+                f"(max {MAX_BODY_BYTES})"
+            )
         try:
             return json.loads(self.rfile.read(length).decode())
-        except Exception:
-            return {}
+        except (ValueError, UnicodeDecodeError):
+            raise ValueError("request body is not valid JSON")
+
+    def _read_body(self):
+        """Read the request body, sending 400/413 on error.
+
+        Returns the parsed dict, or None when an error was sent.
+        """
+        try:
+            return self._body()
+        except self.BodyTooLargeError as e:
+            self._send(413, {"error": str(e)})
+            return None
+        except ValueError as e:
+            self._send(400, {"error": str(e)})
+            return None
 
     def _bearer(self) -> str:
         auth = self.headers.get("Authorization", "")
@@ -260,6 +369,14 @@ class Handler(BaseHTTPRequestHandler):
         return m.group(1) if m else ""
 
     def _require_admin(self) -> bool:
+        # F-S19: admin endpoints are rate-limited per client IP, so a
+        # leaked-or-guessed token cannot be brute-forced without bound
+        # and a bad actor cannot hammer the admin surface for free.
+        # The limit is checked before the token so the 401 path itself
+        # is also bounded; a failed check returns 429.
+        if not admin_rate_ok(self.client_address[0]):
+            self._send(429, {"error": "rate limit exceeded, slow down"})
+            return False
         if not hmac.compare_digest(self._bearer(), ADMIN_TOKEN):
             self._send(401, {"error": "admin authentication required"})
             return False
@@ -326,7 +443,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/admin/customers":
             if not self._require_admin():
                 return
-            data = self._body()
+            data = self._read_body()
+            if data is None:
+                return
             try:
                 cust = create_customer(
                     data.get("name", "unnamed"),
@@ -361,17 +480,44 @@ class Handler(BaseHTTPRequestHandler):
                 "tier": cust["tier"],
                 "contact": "Pehlivanovicparis@gmail.com",
             })
-        data = self._body()
+        data = self._read_body()
+        if data is None:
+            return
         messages = data.get("messages")
         if not isinstance(messages, list) or not messages:
             return self._send(400, {"error": "messages[] is required"})
+        if len(messages) > MAX_MESSAGES:
+            return self._send(400, {
+                "error": f"at most {MAX_MESSAGES} messages per request"})
+        for m in messages:
+            if not isinstance(m, dict):
+                return self._send(400, {
+                    "error": "each message must be an object"})
+            content = m.get("content", "")
+            if isinstance(content, str) and len(content) > MAX_MESSAGE_CHARS:
+                return self._send(400, {
+                    "error": f"message content over {MAX_MESSAGE_CHARS} chars"})
+        # F-S7: only operator-configured models reach the paid
+        # upstream. A caller-chosen model outside the allowlist is
+        # rejected; the default applies when none is given.
         model = data.get("model", MODEL)
+        if model not in ALLOWED_MODELS:
+            return self._send(400, {
+                "error": f"model {model!r} is not available"})
         # Inject the CIV-GUIDE identity ahead of the customer's messages.
         upstream_messages = ([{"role": "system", "content": GUIDE_SYSTEM}]
                              + messages)
         passthrough = {k: v for k, v in data.items()
-                       if k in ("temperature", "max_tokens", "top_p",
+                       if k in ("temperature", "top_p",
                                 "frequency_penalty", "presence_penalty")}
+        if "max_tokens" in data:
+            # F-S7: clamp, never forward unbounded.
+            try:
+                passthrough["max_tokens"] = max(
+                    1, min(int(data["max_tokens"]), MAX_TOKENS))
+            except (TypeError, ValueError):
+                return self._send(400, {
+                    "error": "max_tokens must be an integer"})
         try:
             result = provider_chat(upstream_messages, model, **passthrough)
         except ProviderError as e:
@@ -382,9 +528,14 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     init_db()
-    # Bind 0.0.0.0 — Render routes traffic straight to the process; there is no Caddy/reverse proxy in front anymore.
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"CIV rental backend on 127.0.0.1:{PORT} "
+    # Bind 127.0.0.1 by default (F-S12). Bind 0.0.0.0 only when the
+    # operator explicitly opts in with RENTAL_BIND_ALL=1 — the Render
+    # deploy needs it because Render routes traffic straight to the
+    # process with no reverse proxy in front; anywhere else the
+    # loopback bind keeps the service off the network.
+    host = "0.0.0.0" if env("RENTAL_BIND_ALL", "") == "1" else "127.0.0.1"  # nosec B104 - 0.0.0.0 only on explicit RENTAL_BIND_ALL=1 opt-in
+    server = ThreadingHTTPServer((host, PORT), Handler)
+    print(f"CIV rental backend on {host}:{PORT} "
           f"(model={MODEL}, db={DB_PATH})")
     print("Put it behind a reverse proxy (nginx/Caddy) with TLS for production.")
     try:

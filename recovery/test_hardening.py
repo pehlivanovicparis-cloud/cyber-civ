@@ -110,9 +110,9 @@ class TestRateLimitMutate(unittest.TestCase, _ServerMixin):
 class TestAuthBruteForce(unittest.TestCase, _ServerMixin):
     def test_repeated_failed_auth_blocks_ip(self):
         limiter = RateLimiter(auth_fail_limit=3, auth_block_seconds=60)
-        base = self._start(auth=("user", "correct"),
+        base = self._start(auth=("user", "fake-correct-password"),
                            rate_limiter=limiter)
-        wrong = _Client(base, auth=_auth_header("user", "wrong"))
+        wrong = _Client(base, auth=_auth_header("user", "fake-wrong-password"))
         # Three failed attempts -> 401 each.
         for _ in range(3):
             status, _, _ = wrong.get("/health")
@@ -122,20 +122,20 @@ class TestAuthBruteForce(unittest.TestCase, _ServerMixin):
         self.assertEqual(status, 429)
         self.assertIn("Retry-After", headers)
         # Correct credentials are also blocked while the IP is blocked.
-        right = _Client(base, auth=_auth_header("user", "correct"))
+        right = _Client(base, auth=_auth_header("user", "fake-correct-password"))
         status, _, _ = right.get("/health")
         self.assertEqual(status, 429)
 
     def test_correct_auth_still_works(self):
-        base = self._start(auth=("user", "correct"))
-        client = _Client(base, auth=_auth_header("user", "correct"))
+        base = self._start(auth=("user", "fake-correct-password"))
+        client = _Client(base, auth=_auth_header("user", "fake-correct-password"))
         status, _, body = client.get("/health")
         self.assertEqual(status, 200)
         self.assertEqual(body.get("status"), "ok")
 
     def test_wrong_auth_is_401_not_500(self):
-        base = self._start(auth=("user", "correct"))
-        client = _Client(base, auth=_auth_header("user", "wrong"))
+        base = self._start(auth=("user", "fake-correct-password"))
+        client = _Client(base, auth=_auth_header("user", "fake-wrong-password"))
         status, _, body = client.get("/health")
         self.assertEqual(status, 401)
         self.assertEqual(body.get("error"), "authentication required")

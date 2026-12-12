@@ -46,7 +46,15 @@ import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, List, Optional
+
+try:
+    from ..safe_fetch import validate_url
+except ImportError:  # run as a loose module, not as a package
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from safe_fetch import validate_url
 
 # Public Ethereum RPC endpoints (no API key needed; verified live
 # 2026-11-01). Tried in order until one answers.
@@ -132,12 +140,17 @@ class SignalMonitor:
         ).encode()
         for url in self.rpc_urls:
             try:
+                # SSRF guard (F-S11): RPC endpoints are public https
+                # only; a private/loopback URL is never fetched. A
+                # blocked URL raises ValueError, which is caught
+                # below and moves on to the next endpoint.
+                validate_url(url)
                 req = urllib.request.Request(
                     url, data=payload,
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=self.rpc_timeout) as resp:
+                with urllib.request.urlopen(req, timeout=self.rpc_timeout) as resp:  # nosec B310 - URL validated by safe_fetch.validate_url above
                     data = json.loads(resp.read().decode())
                 if data.get("error"):
                     continue

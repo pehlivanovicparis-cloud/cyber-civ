@@ -51,12 +51,41 @@ Authentication (Basic Auth):
     prompt for the username/password automatically.
   - Credentials come from, in order: the RECOVERY_USER /
     RECOVERY_PASS environment variables, then a `recovery/.auth`
-    file (JSON: {"user": "...", "pass": "..."}), then no auth.
-  - No credentials configured = no auth (local-only use). NEVER
-    expose the API publicly without credentials configured.
+    file (JSON: {"user": "...", "pass": "..."}).
+  - If NO credentials are configured, the service FAILS CLOSED: it
+    starts, but every request gets 503 "authentication not
+    configured" and nothing is served (F-S8). The old behaviour —
+    no creds = no auth — is gone: this API is tunnel-exposed, so
+    serving unauthenticated was never safe. Tests and local-only
+    throwaway runs pass auth=False explicitly to opt out.
   - The `.auth` file is 0600 and git-ignored; it holds the password.
   - Credential comparison is constant-time (hmac.compare_digest),
     so there is no timing side channel.
+
+CSRF protection (F-S17):
+  - Basic Auth alone does not stop CSRF: a browser that has the
+    credentials cached sends them automatically with a cross-site
+    request. State-changing POSTs (/accounts, /incidents,
+    /cycles/run, /transfers) therefore ALSO require an
+    `X-CSRF-Token` header matching the per-instance token issued
+    by GET /csrf-token (itself Basic-Auth-protected). Missing or
+    wrong token -> 403. The token is random per server start and
+    is compared in constant time.
+  - The check applies only when credentials are configured. With
+    auth=False (tests / local-only) there is no ambient credential
+    for a cross-site request to ride on, so no token is required.
+    Read-only POSTs (/sense, /ingest/*) never change state and are
+    exempt.
+
+Security headers (F-S14):
+  - Every JSON response carries X-Content-Type-Options: nosniff,
+    X-Frame-Options: DENY, Referrer-Policy: no-referrer,
+    Content-Security-Policy: default-src 'none'; frame-ancestors
+    'none', and Cache-Control: no-store. The /dashboard HTML page
+    carries the same headers except CSP (it uses an inline script,
+    which that CSP would block). No HSTS: the service is reached
+    over plain HTTP on localhost / behind the operator's own
+    TLS-terminating tunnel, and HSTS over HTTP is ignored.
 
 Hardening (2026-11-02, recovery/ratelimit.py):
   - Rate limiting, per client IP, in-memory (stdlib only, no new
@@ -87,6 +116,7 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import threading
 import time
 import urllib.request
@@ -94,6 +124,13 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional, Tuple
+
+try:
+    from ..safe_fetch import validate_url
+except ImportError:  # run as a loose module, not as a package
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from safe_fetch import validate_url
 
 from .bip32 import BIP32DerivationError, derive_addresses
 from .engine import Account, RecoveryEngine
@@ -148,6 +185,30 @@ def _load_auth() -> Optional[Tuple[str, str]]:
     return None
 
 
+# Security headers (F-S14). Applied to every JSON response; the
+# /dashboard HTML page gets all but CSP (it uses an inline script).
+# No HSTS: the service is reached over plain HTTP on localhost /
+# behind the operator's own TLS-terminating tunnel.
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+    "Cache-Control": "no-store",
+}
+# Same set minus CSP, for the dashboard HTML page.
+SECURITY_HEADERS_HTML = {
+    k: v for k, v in SECURITY_HEADERS.items()
+    if k != "Content-Security-Policy"
+}
+
+# POST paths that change engine state (F-S17). These require a CSRF
+# token in addition to Basic Auth whenever credentials are configured.
+MUTATING_PATHS = frozenset(
+    {"/accounts", "/incidents", "/cycles/run", "/transfers"}
+)
+
+
 class BodyTooLargeError(ValueError):
     """Request body exceeds MAX_BODY_BYTES. Mapped to HTTP 413."""
 
@@ -175,8 +236,13 @@ class RecoveryHTTPServer(ThreadingHTTPServer):
     """HTTP server holding one RecoveryEngine instance.
 
     auth: None = auto-load from env vars / recovery/.auth;
-          False = no auth (local-only / tests);
+          False = no auth (local-only / tests — explicit opt-out);
           (user, password) tuple = enforce these credentials.
+
+    Fail-closed (F-S8): when auth is None and no credentials are
+    configured anywhere, the server starts but refuses to serve:
+    every request gets 503 "authentication not configured". The
+    flag lives on `auth_unconfigured`; _require_auth enforces it.
 
     state_path: where the engine state is persisted. On startup the
     server loads the state file if it exists (so a restart resumes
@@ -211,10 +277,18 @@ class RecoveryHTTPServer(ThreadingHTTPServer):
         self.engine = engine or RecoveryEngine()
         if auth is False:
             self.auth = None
+            self.auth_unconfigured = False  # explicit local-only opt-out
         elif auth is None:
             self.auth = _load_auth()
+            # F-S8: no credentials anywhere = fail closed (503 on
+            # every request), never serve unauthenticated.
+            self.auth_unconfigured = self.auth is None
         else:
             self.auth = auth
+            self.auth_unconfigured = False
+        # CSRF token (F-S17): random per server instance, issued by
+        # GET /csrf-token, required on mutating POSTs when auth is on.
+        self.csrf_token = secrets.token_urlsafe(32)
         # Rate limiting (in-memory, per client IP). None = a fresh
         # default limiter. Pass rate_limiter=False to disable it
         # (tests that need unlimited requests).
@@ -248,9 +322,11 @@ class RecoveryHTTPServer(ThreadingHTTPServer):
                     break
                 try:
                     port = self.server_address[1]
-                    req = urllib.request.Request(
-                        f"http://127.0.0.1:{port}/health"
-                    )
+                    health_url = f"http://127.0.0.1:{port}/health"
+                    # SSRF guard (F-S11): fixed loopback URL, validated
+                    # like every other outbound fetch in this repo.
+                    validate_url(health_url, allow_loopback=True)
+                    req = urllib.request.Request(health_url)
                     if self.auth is not None:
                         user, password = self.auth
                         token = base64.b64encode(
@@ -259,7 +335,7 @@ class RecoveryHTTPServer(ThreadingHTTPServer):
                         req.add_header(
                             "Authorization", f"Basic {token}"
                         )
-                    with urllib.request.urlopen(req, timeout=10) as resp:
+                    with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310 - fixed loopback URL validated by safe_fetch.validate_url above
                         if resp.status == 200:
                             self.keep_alive_pings += 1
                 except Exception:
@@ -292,6 +368,8 @@ class RecoveryRequestHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        for name, value in SECURITY_HEADERS.items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -344,6 +422,8 @@ class RecoveryRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Retry-After", str(int(retry_after) + 1))
         self.send_header("Content-Length", str(len(body)))
+        for name, value in SECURITY_HEADERS.items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -371,7 +451,16 @@ class RecoveryRequestHandler(BaseHTTPRequestHandler):
         authenticating for AUTH_BLOCK_SECONDS (429 instead of 401).
         This is the brute-force defense for Basic Auth over a public
         tunnel.
+
+        Fail-closed (F-S8): when no credentials are configured at
+        all, every request gets 503 instead of being served
+        unauthenticated.
         """
+        if self.server.auth_unconfigured:
+            self._send(503, {
+                "error": "authentication not configured — set "
+                         "RECOVERY_USER/RECOVERY_PASS or recovery/.auth"})
+            return False
         creds = self.server.auth
         if creds is None:
             return True
@@ -389,8 +478,29 @@ class RecoveryRequestHandler(BaseHTTPRequestHandler):
         self.send_header("WWW-Authenticate", 'Basic realm="cyber-civ-recovery"')
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        for name, value in SECURITY_HEADERS.items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
+        return False
+
+    def _require_csrf(self) -> bool:
+        """Require a valid X-CSRF-Token on state-changing requests.
+
+        Applies only when credentials are configured (F-S17): a
+        browser with cached Basic Auth credentials sends them with
+        any cross-site request, so the token is the second factor
+        that proves the request came from our own dashboard/client.
+        With auth=False (tests / local-only) there is no ambient
+        credential to ride on, so no token is required. Sends a 403
+        and returns False when the token is missing or wrong.
+        """
+        if self.server.auth is None:
+            return True
+        token = self.headers.get("X-CSRF-Token", "")
+        if token and hmac.compare_digest(token, self.server.csrf_token):
+            return True
+        self._send(403, {"error": "missing or invalid CSRF token"})
         return False
 
     def log_message(self, fmt, *args):  # keep stdout clean
@@ -420,8 +530,11 @@ class RecoveryRequestHandler(BaseHTTPRequestHandler):
                     "POST /sense": "sense money from a mere signal",
                     "POST /ingest/mt940": "parse an MT940 statement snippet",
                     "POST /ingest/xpub": "validate an xpub, derive addresses, resolve balances",
+                    "GET /csrf-token": "issue the CSRF token for mutating POSTs",
                 },
             })
+        elif self.path == "/csrf-token":
+            self._send(200, {"csrf_token": self.server.csrf_token})
         elif self.path == "/dashboard":
             dashboard = Path(__file__).resolve().parent / "dashboard.html"
             try:
@@ -432,6 +545,8 @@ class RecoveryRequestHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            for name, value in SECURITY_HEADERS_HTML.items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
         elif self.path == "/health":
@@ -458,6 +573,10 @@ class RecoveryRequestHandler(BaseHTTPRequestHandler):
             return
         if not self._check_rate_limit("mutate"):
             return
+        # F-S17: mutating POSTs need a valid CSRF token on top of
+        # Basic Auth whenever credentials are configured.
+        if self.path in MUTATING_PATHS and not self._require_csrf():
+            return
         engine = self.server.engine
         try:
             body = _json_body(self)
@@ -466,6 +585,8 @@ class RecoveryRequestHandler(BaseHTTPRequestHandler):
             self.send_response(413)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            for name, value in SECURITY_HEADERS.items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
             return
@@ -689,7 +810,9 @@ def serve(host: str = "127.0.0.1", port: int = 8000,
           keep_alive_interval: Optional[float] = None) -> RecoveryHTTPServer:
     """Build (but do not start) the recovery API server.
 
-    auth: None = auto-load (env vars / recovery/.auth);
+    auth: None = auto-load (env vars / recovery/.auth); if nothing is
+          configured the server starts but answers 503 to every
+          request (fail closed, F-S8);
           False = no auth; (user, password) = enforce these.
     state_path: persistence file (default recovery/state.json);
           False = no persistence.
@@ -713,8 +836,12 @@ def run_server(host: str = "127.0.0.1", port: int = 8000,
                    state_path=state_path, rate_limiter=rate_limiter,
                    keep_alive_interval=keep_alive_interval)
     print(f"Cyber CIV recovery API listening on http://{host}:{port}")
-    print("Auth: " + ("ON (Basic Auth required)"
-                      if server.auth else "OFF (no credentials configured)"))
+    if server.auth_unconfigured:
+        print("Auth: NOT CONFIGURED — refusing to serve (503 on every "
+              "request). Set RECOVERY_USER/RECOVERY_PASS or recovery/.auth.")
+    else:
+        print("Auth: " + ("ON (Basic Auth required)"
+                          if server.auth else "OFF (explicit local-only)"))
     print("State: " + (f"persisted to {server.state_path}"
                        if server.state_path else "in-memory only"))
     print("Endpoints: /health /accounts /incidents /cycles/run /transfers /summary /audit")

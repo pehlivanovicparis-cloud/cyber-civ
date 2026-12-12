@@ -186,7 +186,7 @@ class TestRecoveryAPIAuth(unittest.TestCase):
 
     def setUp(self):
         self.server = serve("127.0.0.1", 0, engine=RecoveryEngine(),
-                            auth=("testuser", "testpass"))
+                            auth=("testuser", "fake-test-password"))
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever,
                                        daemon=True)
@@ -215,13 +215,13 @@ class TestRecoveryAPIAuth(unittest.TestCase):
         self.assertIn("error", body)
 
     def test_wrong_credentials_is_401(self):
-        status, body = self._get("/health", "testuser", "wrongpass")
+        status, body = self._get("/health", "testuser", "fake-wrong-password")
         self.assertEqual(status, 401, body)
-        status, body = self._get("/health", "wronguser", "testpass")
+        status, body = self._get("/health", "wronguser", "fake-test-password")
         self.assertEqual(status, 401, body)
 
     def test_correct_credentials_is_200(self):
-        status, body = self._get("/health", "testuser", "testpass")
+        status, body = self._get("/health", "testuser", "fake-test-password")
         self.assertEqual(status, 200, body)
         self.assertEqual(body["status"], "ok")
 

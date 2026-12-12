@@ -27,8 +27,13 @@ PRICE_STARTER          Stripe Price ID for the Starter tier (required)
 PRICE_PRO              Stripe Price ID for the Pro tier (required)
 WEBHOOK_PORT           listen port (default 8766)
 WEBHOOK_DB             sqlite path (default webhook.db next to this file)
-SMTP_HOST/PORT/USER/PASS/FROM  optional; without these the new API key is
-                       printed to stdout for manual delivery instead of emailed
+WEBHOOK_RATE_LIMIT     webhook requests/minute per IP (default 60)
+WEBHOOK_BIND_ALL       set to "1" to bind 0.0.0.0 (Render deploy);
+                       default binds 127.0.0.1
+SMTP_HOST/PORT/USER/PASS/FROM  required for key delivery by email.
+                       Without these, key delivery FAILS LOUDLY and the
+                       key must be re-issued manually — the key is
+                       never printed to stdout (F-S9).
 
 Copyright (c) 2026 Paris Pehlivanovic. All rights reserved.
 PROPRIETARY — see LICENSE for terms.
@@ -40,6 +45,7 @@ import json
 import os
 import smtplib
 import sqlite3
+import sys
 import threading
 import time
 from email.message import EmailMessage
@@ -47,6 +53,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
+
+# Shared SSRF guard (repo root). The webhook runs as a script /
+# imported with only its own dir on sys.path, so add the repo root.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from safe_fetch import validate_url  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 
@@ -65,6 +76,47 @@ PORT = int(env("WEBHOOK_PORT", "8766"))
 DB_PATH = Path(env("WEBHOOK_DB", str(HERE / "webhook.db")))
 TOLERANCE = 300  # seconds; Stripe replay-protection window
 STALE_AFTER = 600  # seconds; abandoned 'processing' claims may be reclaimed
+# Webhook rate limit, requests/minute per client IP (F-S18). Stripe
+# delivers events sparsely and retries on 5xx; 60/min is generous
+# for legitimate traffic and bounds a flood from one IP.
+WEBHOOK_RATE_LIMIT = int(env("WEBHOOK_RATE_LIMIT", "60"))
+# Maximum webhook body size (F-S6 pattern). Stripe event payloads are
+# small JSON; 1 MiB is generous. Above that the request is rejected
+# 413 before any of the body is read.
+MAX_BODY_BYTES = 1_048_576
+
+# ---------------------------------------------------------------------------
+# Rate limiting (in-memory, per IP, fixed window)
+# ---------------------------------------------------------------------------
+
+_hits: dict[str, list[float]] = {}
+_hits_lock = threading.Lock()
+
+
+def _rate_ok(ip: str) -> bool:
+    now = time.time()
+    with _hits_lock:
+        lst = _hits.setdefault(ip, [])
+        lst[:] = [t for t in lst if now - t < 60]
+        if len(lst) >= WEBHOOK_RATE_LIMIT:
+            return False
+        lst.append(now)
+        return True
+
+
+# ---------------------------------------------------------------------------
+# Security headers (F-S14)
+# ---------------------------------------------------------------------------
+# Conservative set on every JSON response. No HSTS: this service is
+# reached over plain HTTP on localhost / behind the operator's own
+# TLS-terminating proxy, and HSTS over HTTP is ignored by browsers.
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+    "Cache-Control": "no-store",
+}
 
 PRICE_TO_TIER = {
     env("PRICE_STARTER", required=True): "starter",
@@ -191,14 +243,22 @@ class AdminError(Exception):
 
 
 def admin(method: str, path: str, body: dict | None = None) -> dict:
+    url = ADMIN_URL + path
+    # SSRF guard (F-S11): the admin URL is operator-configured (env),
+    # so plain http to loopback is allowed for local deployments;
+    # anything else must be https to a public address.
+    try:
+        validate_url(url, allow_loopback=True)
+    except ValueError as e:
+        raise AdminError(f"admin {method} {path}: URL blocked ({e})")
     req = Request(
-        ADMIN_URL + path,
+        url,
         data=json.dumps(body).encode() if body is not None else None,
         headers={"Authorization": f"Bearer {ADMIN_TOKEN}",
                  "Content-Type": "application/json"},
         method=method)
     try:
-        with urlopen(req, timeout=15) as resp:
+        with urlopen(req, timeout=15) as resp:  # nosec B310 - URL validated by safe_fetch.validate_url above
             return json.loads(resp.read().decode())
     except HTTPError as e:
         raise AdminError(f"admin {method} {path}: HTTP {e.code}")
@@ -223,6 +283,14 @@ Questions: Pehlivanovicparis@gmail.com
 TIER_LIMITS = {"starter": "1,000", "pro": "10,000", "enterprise": "unlimited"}
 
 
+class DeliveryUnavailable(Exception):
+    """SMTP is not configured, so the key cannot be delivered.
+
+    The exception message names NO key material: the key itself is
+    never written to stdout, a log, or an error message (F-S9).
+    """
+
+
 def deliver_key(email: str | None, key: str, tier: str):
     body = WELCOME.format(key=key, tier=tier,
                           limit=TIER_LIMITS.get(tier, "?"),
@@ -239,10 +307,14 @@ def deliver_key(email: str | None, key: str, tier: str):
             s.send_message(msg)
         print(f"[webhook] key emailed to {email}")
     else:
-        print("=" * 60)
-        print("[webhook] SMTP not configured — deliver this key manually:")
-        print(body)
-        print("=" * 60)
+        # F-S9: the old code printed the full key (and the whole
+        # welcome body containing it) to stdout here. That path is
+        # gone: delivery fails loudly, the caller logs the failure
+        # with only the Stripe customer / rental IDs, and the key
+        # must be re-issued manually. The key is never printed.
+        raise DeliveryUnavailable(
+            "SMTP not configured; key delivery unavailable"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -350,6 +422,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        for name, value in SECURITY_HEADERS.items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -364,7 +438,22 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path != "/stripe-webhook":
             return self._send(404, {"error": "not found"})
-        length = int(self.headers.get("Content-Length", 0) or 0)
+        # F-S18: per-IP rate limit on the webhook endpoint.
+        if not _rate_ok(self.client_address[0]):
+            return self._send(429, {"error": "rate limit exceeded, slow down"})
+        # F-S6 pattern: malformed Content-Length used to raise an
+        # uncaught ValueError (500); an absent cap let a caller make
+        # the server read an unbounded body. Both rejected here.
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+        except (TypeError, ValueError):
+            return self._send(400, {"error": "malformed Content-Length"})
+        if length < 0:
+            return self._send(400, {"error": "malformed Content-Length"})
+        if length > MAX_BODY_BYTES:
+            return self._send(413, {
+                "error": f"request body too large: {length} bytes "
+                         f"(max {MAX_BODY_BYTES})"})
         payload = self.rfile.read(length)
         sig = self.headers.get("Stripe-Signature", "")
         if not verify_signature(payload, sig):
@@ -399,9 +488,14 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     init_db()
-    # Bind 0.0.0.0 — Render routes traffic straight to the process; there is no Caddy/reverse proxy in front anymore.
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"Stripe webhook receiver on 127.0.0.1:{PORT}/stripe-webhook")
+    # Bind 127.0.0.1 by default (F-S12). Bind 0.0.0.0 only when the
+    # operator explicitly opts in with WEBHOOK_BIND_ALL=1 — the Render
+    # deploy needs it because Render routes traffic straight to the
+    # process with no reverse proxy in front; anywhere else the
+    # loopback bind keeps the service off the network.
+    host = "0.0.0.0" if env("WEBHOOK_BIND_ALL", "") == "1" else "127.0.0.1"  # nosec B104 - 0.0.0.0 only on explicit WEBHOOK_BIND_ALL=1 opt-in
+    server = ThreadingHTTPServer((host, PORT), Handler)
+    print(f"Stripe webhook receiver on {host}:{PORT}/stripe-webhook")
     print("Expose it via HTTPS (reverse proxy) and register the public URL "
           "in the Stripe Dashboard.")
     try:
