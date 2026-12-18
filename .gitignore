@@ -37,3 +37,6 @@ recovery/video/concat.txt
 showcase-2026-10-31/
 showcase-2026-11-01/
 showcase-2026-11-01-run2/
+civ_feed.jsonl
+civ_feed_state.json
+sim_outbox.jsonl

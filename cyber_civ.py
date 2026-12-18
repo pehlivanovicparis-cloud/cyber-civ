@@ -35,10 +35,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import math
 import os
 import random
+import re
 import sys
 import time
 from dataclasses import dataclass, field
@@ -307,6 +309,166 @@ def _feed_path() -> Path:
     return Path(__file__).resolve().parent / "world_events.jsonl"
 
 
+# ---------------------------------------------------------------------------
+# Civ feed (Phase A+B, Paris approved deploy 2026-12-17): signed, hash-chained
+# findings from the tool estate beside the sim. Reader only — no tool code,
+# no network. Fail closed: without CYBER_CIV_FEED_KEY in the environment, or
+# on any verification failure, the feed is ignored and the sim degrades to
+# exactly its previous behavior. Tools never move treasury; fed events only
+# enter through generate_event like world-events do.
+# ---------------------------------------------------------------------------
+
+CIV_FEED_VERSION = 1
+CIV_FEED_KINDS = ("event", "intel", "governance", "calibration")
+CIV_FEED_SEVERITIES = ("info", "warn", "high", "critical")
+CIV_FEED_MAX_EVENTS_PER_RUN = 10
+_civ_feed_events_used = 0
+_SECRET_SHAPED = re.compile(
+    r"(sk-[A-Za-z0-9]|ghp_[A-Za-z0-9]|AKIA[0-9A-Z]|-----BEGIN|"
+    r"bearer\s+\S+|password\s*=|api[_-]?key\s*=|secret\s*=)",
+    re.IGNORECASE)
+
+
+def _civ_feed_path() -> Path:
+    override = os.environ.get("CYBER_CIV_FEED_FILE")
+    return Path(override) if override else Path(__file__).resolve().parent / "civ_feed.jsonl"
+
+
+def _civ_feed_state_path() -> Path:
+    override = os.environ.get("CYBER_CIV_FEED_STATE_FILE")
+    return Path(override) if override else Path(__file__).resolve().parent / "civ_feed_state.json"
+
+
+def _civ_outbox_path() -> Path:
+    override = os.environ.get("CYBER_CIV_OUTBOX_FILE")
+    return Path(override) if override else Path(__file__).resolve().parent / "sim_outbox.jsonl"
+
+
+def _civ_feed_load_state() -> dict[str, Any]:
+    try:
+        data = json.loads(_civ_feed_state_path().read_text(encoding="utf-8"))
+        return {"seq": int(data.get("seq", 0)), "prev_sha256": str(data.get("prev_sha256", "")),
+                "dropped": int(data.get("dropped", 0)), "held": int(data.get("held", 0))}
+    except (OSError, ValueError, TypeError):
+        return {"seq": 0, "prev_sha256": "", "dropped": 0, "held": 0}
+
+
+def _civ_feed_save_state(state: dict[str, Any]) -> None:
+    try:
+        path = _civ_feed_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state, sort_keys=True) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _verify_civ_record(rec: Any, key: bytes, seq: int, prev: str) -> bool:
+    if not isinstance(rec, dict):
+        return False
+    if rec.get("v") != CIV_FEED_VERSION or rec.get("seq") != seq + 1:
+        return False
+    if rec.get("prev_sha256") != prev:
+        return False
+    if rec.get("kind") not in CIV_FEED_KINDS or rec.get("world") not in WORLDS:
+        return False
+    if rec.get("severity") not in CIV_FEED_SEVERITIES:
+        return False
+    headline = str(rec.get("headline", ""))
+    if len(headline) > 200 or _SECRET_SHAPED.search(headline):
+        return False
+    try:
+        risk = float(rec["risk"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if not 0.0 <= risk <= 1.0:
+        return False
+    core = {k: v for k, v in rec.items() if k not in ("sha256", "signature")}
+    digest = hashlib.sha256(
+        json.dumps(core, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    if digest != rec.get("sha256"):
+        return False
+    sig = hmac.new(key, digest.encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, str(rec.get("signature", "")))
+
+
+def _pop_civ_feed_event() -> "Event | None":
+    """Pop the next verified event-kind civ-feed record (FIFO).
+
+    Intel/governance/calibration records are consumed and counted as held
+    (Phase C applies them; they never move treasury). Any verification
+    failure poisons the remainder: the file is cleared, drops counted,
+    and None returned — no partial trust.
+    """
+    global _civ_feed_events_used
+    key = os.environ.get("CYBER_CIV_FEED_KEY", "")
+    if not key or _civ_feed_events_used >= CIV_FEED_MAX_EVENTS_PER_RUN:
+        return None
+    path = _civ_feed_path()
+    try:
+        lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    except OSError:
+        return None
+    if not lines:
+        return None
+    state = _civ_feed_load_state()
+    key_bytes = key.encode()
+    while lines:
+        try:
+            rec = json.loads(lines[0])
+        except ValueError:
+            rec = None
+        if not _verify_civ_record(rec, key_bytes, state["seq"], state["prev_sha256"]):
+            state["dropped"] += len(lines)
+            _civ_feed_save_state(state)
+            try:
+                path.write_text("", encoding="utf-8")
+            except OSError:
+                pass
+            return None
+        lines = lines[1:]
+        state["seq"] = rec["seq"]
+        state["prev_sha256"] = rec["sha256"]
+        if rec["kind"] != "event":
+            state["held"] += 1
+            continue
+        _civ_feed_events_used += 1
+        _civ_feed_save_state(state)
+        try:
+            path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        except OSError:
+            pass
+        return Event(
+            world=rec["world"], country="US",
+            risk=max(0.0, min(1.0, float(rec["risk"]))),
+            headline=str(rec.get("headline", ""))[:200],
+            source=f"civ-feed:{rec.get('source_tool', '')}"[:80],
+        )
+    _civ_feed_save_state(state)
+    try:
+        path.write_text("", encoding="utf-8")
+    except OSError:
+        pass
+    return None
+
+
+def aegis_priority_loss(state: dict[str, Any]) -> dict[str, Any] | None:
+    """Open loss with the largest frozen remainder — Aegis RECOVER priority."""
+    losses = [l for l in state.get("loss_ledger", [])
+              if l.get("status") == "open" and l.get("frozen", 0) - l.get("recovered", 0) > 0]
+    return max(losses, key=lambda l: l["frozen"] - l["recovered"]) if losses else None
+
+
+def _append_sim_outbox(record: dict[str, Any]) -> None:
+    """One summary line per generation for the tool estate (summary only)."""
+    try:
+        path = _civ_outbox_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
 def _pop_feed_event() -> "Event | None":
     """Pop the next web-grounded world event off the feed file (FIFO).
 
@@ -344,6 +506,9 @@ def _pop_feed_event() -> "Event | None":
 
 
 def generate_event(rng: random.Random) -> Event:
+    fed = _pop_civ_feed_event()
+    if fed is not None:
+        return fed
     fed = _pop_feed_event()
     if fed is not None:
         return fed
@@ -967,6 +1132,20 @@ def run_generation(state: dict[str, Any], rng: random.Random, delay: float,
             "sanctions": dict(state.get("sanctions", {})),
             "gov_suspended": gov_suspended(state),
         },
+    })
+
+    prio = aegis_priority_loss(state)
+    _append_sim_outbox({
+        "generation": state["generation"],
+        "event_world": event.world, "event_risk": round(event.risk, 3),
+        "event_source": event.source,
+        "fed": event.source.startswith("civ-feed:"),
+        "treasury": {c.name: round(c.treasury, 3) for c in civs},
+        "recovery_pool": round(state.get("recovery_pool", 0.0), 3),
+        "open_losses": sum(1 for l in state.get("loss_ledger", []) if l.get("status") == "open"),
+        "aegis_priority_loss": prio["id"] if prio else None,
+        "aegis_priority_victim": prio["victim"] if prio else None,
+        "fallback": bool(fallback_event), "collapse": collapse,
     })
 
     state["generation"] += 1

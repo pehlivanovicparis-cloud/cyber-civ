@@ -7,7 +7,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>CYBER CIV — Persistent Evolving Cyber Civilization | Paris Pehlivanovic</title>
 <meta name="description" content="CYBER CIV is a persistent multi-agent simulation: five AI civilizations — Ares, Pax, Vex, Archon, a sovereign regulator that sanctions, vetoes, and can be voted out of power, and Aegis, a custodian that recovers stolen funds. Watch them live.">
@@ -171,10 +171,15 @@ python3 cyber_civ.py
 python3 cyber_civ.py --generations 100 --seed 7
 
 <span class="c"># no terminal? open the live dashboard</span>
-<a href="demo.html" style="color:#ffd166">demo.html</a>  <span class="c">— runs the full simulation in-browser</span></pre>
+<a href="demo.html" style="color:#ffd166">demo.html</a>  <span class="c">— browser demo (see feed status below)</span></pre>
     <div class="btns" style="justify-content:flex-start;margin-top:18px">
       <a class="btn gold" href="demo.html">▶ Open the live demo</a>
     </div>
+  </section>
+
+  <section id="feed">
+    <h2>Tool feed <span>status</span></h2>
+    <p class="lede">Phase A+B is integrated into the Python engine (five civilizations, including Aegis): a signed, hash-chained civ-feed reader beside the world-events feed, plus a per-generation summary outbox. Detection findings can enter as labeled events and Aegis recovery priority is explicit; tools never move treasury. The reader is fail-closed — it stays inactive until the operator supplies the feed key via environment and a signed feed file, and any tampered record poisons the remainder. Honest denominators from the 470-tool registry: 260 execute-verified tools may produce findings, 23 reference/gated entries inform as knowledge only, 9 dry-run tools are held, and 178 excluded tools are refused. The browser demo on this site is an older four-civilization build and does not consume the signed feed; it is not the five-civilization engine.</p>
   </section>
 
   <section id="license">
