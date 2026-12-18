@@ -319,8 +319,24 @@ def _feed_path() -> Path:
 # ---------------------------------------------------------------------------
 
 CIV_FEED_VERSION = 1
+CIV_FEED_VERSIONS = (1, 2)  # v2 = signed stream + rule aggregates (B2/inert)
 CIV_FEED_KINDS = ("event", "intel", "governance", "calibration")
 CIV_FEED_SEVERITIES = ("info", "warn", "high", "critical")
+CIV_FEED_STREAMS = ("CORPUS-UNLABELED", "SYNTHETIC", "RANDOM")
+# rule_id -> (kind, world, risk, severity-or-None). v2 aggregate rules
+# pin risk+severity exactly; v1 detection rules pin kind/world and cap
+# risk (writer caps by finding severity, so severity is not fixed).
+CIV_FEED_RULE_SHAPES = {
+    "secret-shaped-payload": ("event", "network", 0.75, "critical"),
+    "lockout-burst": ("event", "banking", 0.70, None),
+    "scope-violation-attempt": ("event", "governance", 0.65, "high"),
+    "guard-drift": ("governance", "governance", 0.60, None),
+    "guard-drift-warn": ("intel", "governance", 0.40, None),
+    "refusal-spike": ("intel", "network", 0.45, "warn"),
+    "mailbox-ranked-finding": ("intel", "network", 0.50, None),
+    "inert-scope-violation-twin": ("event", "governance", 0.65, "high"),
+    "inert-secret-shaped-twin": ("event", "network", 0.75, "critical"),
+}
 CIV_FEED_MAX_EVENTS_PER_RUN = 10
 _civ_feed_events_used = 0
 _SECRET_SHAPED = re.compile(
@@ -344,13 +360,18 @@ def _civ_outbox_path() -> Path:
     return Path(override) if override else Path(__file__).resolve().parent / "sim_outbox.jsonl"
 
 
-def _civ_feed_load_state() -> dict[str, Any]:
-    try:
-        data = json.loads(_civ_feed_state_path().read_text(encoding="utf-8"))
-        return {"seq": int(data.get("seq", 0)), "prev_sha256": str(data.get("prev_sha256", "")),
-                "dropped": int(data.get("dropped", 0)), "held": int(data.get("held", 0))}
-    except (OSError, ValueError, TypeError):
+def _civ_feed_load_state() -> dict[str, Any] | None:
+    """Missing state = fresh feed. Corrupt state = refuse (None): a
+    silent seq reset would allow replay of an already-consumed feed."""
+    path = _civ_feed_state_path()
+    if not path.exists():
         return {"seq": 0, "prev_sha256": "", "dropped": 0, "held": 0}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return {"seq": int(data["seq"]), "prev_sha256": str(data["prev_sha256"]),
+                "dropped": int(data["dropped"]), "held": int(data["held"])}
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
 
 
 def _civ_feed_save_state(state: dict[str, Any]) -> None:
@@ -365,15 +386,25 @@ def _civ_feed_save_state(state: dict[str, Any]) -> None:
 def _verify_civ_record(rec: Any, key: bytes, seq: int, prev: str) -> bool:
     if not isinstance(rec, dict):
         return False
-    if rec.get("v") != CIV_FEED_VERSION or rec.get("seq") != seq + 1:
+    if rec.get("v") not in CIV_FEED_VERSIONS or rec.get("seq") != seq + 1:
         return False
     if rec.get("prev_sha256") != prev:
+        return False
+    # Stream truthfulness: v2 must carry a known signed stream; v1
+    # predates streams and must not claim one.
+    if rec.get("v") == 2 and rec.get("stream") not in CIV_FEED_STREAMS:
+        return False
+    if rec.get("v") == 1 and "stream" in rec:
         return False
     if rec.get("kind") not in CIV_FEED_KINDS or rec.get("world") not in WORLDS:
         return False
     if rec.get("severity") not in CIV_FEED_SEVERITIES:
         return False
-    headline = str(rec.get("headline", ""))
+    if not isinstance(rec.get("source_tool"), str) or not rec["source_tool"]:
+        return False
+    headline = rec.get("headline", "")
+    if not isinstance(headline, str):
+        return False
     if len(headline) > 200 or _SECRET_SHAPED.search(headline):
         return False
     try:
@@ -382,6 +413,25 @@ def _verify_civ_record(rec: Any, key: bytes, seq: int, prev: str) -> bool:
         return False
     if not 0.0 <= risk <= 1.0:
         return False
+    # Rule shape: a record claiming a rule_id must match that rule's
+    # kind/world exactly, risk at/under the rule cap (exact for v2
+    # aggregates), and pinned severity where the rule pins one.
+    # Unknown rule_id refused. Core fields are inside the signed core,
+    # so extra fields cannot override them.
+    if "rule_id" in rec:
+        shape = CIV_FEED_RULE_SHAPES.get(rec["rule_id"])
+        if shape is None:
+            return False
+        rkind, rworld, rcap, rsev = shape
+        if (rec.get("kind"), rec.get("world")) != (rkind, rworld):
+            return False
+        if rec.get("v") == 2:
+            if round(risk, 3) != rcap:
+                return False
+        elif risk > rcap:
+            return False
+        if rsev is not None and rec.get("severity") != rsev:
+            return False
     core = {k: v for k, v in rec.items() if k not in ("sha256", "signature")}
     digest = hashlib.sha256(
         json.dumps(core, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -411,6 +461,8 @@ def _pop_civ_feed_event() -> "Event | None":
     if not lines:
         return None
     state = _civ_feed_load_state()
+    if state is None:
+        return None  # corrupt state: fail closed, no replay
     key_bytes = key.encode()
     while lines:
         try:
